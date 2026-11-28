@@ -1,0 +1,291 @@
+"""Nguồn signal từ ví top Hyperliquid. Không cần NLP: fill đã có cấu trúc."""
+from __future__ import annotations
+
+import asyncio
+import json
+import random
+import time
+from collections import deque
+from datetime import datetime, timezone
+
+import aiohttp
+
+from ..models import Signal
+
+INFO = "https://api.hyperliquid.xyz/info"
+STATS = "https://stats-data.hyperliquid.xyz/Mainnet/leaderboard"
+WS = "wss://api.hyperliquid.xyz/ws"
+
+HLP = "0xdfc24b077bc1425ad1dea75bcb6f8158e10df303"
+
+# Hyperliquid dùng tên rút gọn; Binance dùng hệ số 1000
+COIN_MAP = {
+    "kPEPE": "1000PEPE", "kSHIB": "1000SHIB", "kDOGE": "1000DOGE",
+    "kBONK": "1000BONK", "kFLOKI": "1000FLOKI", "kLUNC": "1000LUNC",
+    "kXEC": "1000XEC", "kSATS": "1000SATS", "kRATS": "1000RATS",
+}
+
+ENTRY_DIRS = {"Open Long", "Open Short", "Long > Short", "Short > Long"}
+
+# ngưỡng lọc cohort
+MIN_EQUITY = 50_000
+MAX_EQUITY = 100_000_000
+MIN_MONTH_ROI = 0.10
+MAX_DRAWDOWN = 0.35
+MIN_FILLS_30D = 200
+COHORT_MAX = 40
+REFRESH_SEC = 6 * 3600
+PERSIST_SEC = 45
+
+
+class RateLimiter:
+    """Token bucket theo weight. Hyperliquid: 1200 weight/phút/IP."""
+
+    def __init__(self, weight_per_min: int = 600):
+        self.cap = weight_per_min
+        self.tokens = float(weight_per_min)
+        self.rate = weight_per_min / 60.0
+        self.ts = time.monotonic()
+        self.lock = asyncio.Lock()
+
+    async def take(self, weight: int):
+        async with self.lock:
+            while True:
+                now = time.monotonic()
+                self.tokens = min(self.cap, self.tokens + (now - self.ts) * self.rate)
+                self.ts = now
+                if self.tokens >= weight:
+                    self.tokens -= weight
+                    return
+                await asyncio.sleep((weight - self.tokens) / self.rate)
+
+
+class HyperliquidSource:
+    def __init__(self, session: aiohttp.ClientSession, on_signal, tradable: set[str],
+                 blacklist_wallets: set[str] | None = None):
+        self.s = session
+        self.on_signal = on_signal
+        self.tradable = tradable                 # {"BTCUSDT", ...} từ ccxt markets
+        self.blacklist = blacklist_wallets or set()
+        self.rl = RateLimiter()
+        self.cohort: dict[str, dict] = {}         # addr -> stats
+        self.seen_tids: deque[str] = deque(maxlen=20_000)
+        self.pending: dict[str, dict] = {}
+        self.ws: aiohttp.ClientWebSocketResponse | None = None
+        self.subscribed: set[str] = set()
+        self.last_pos: dict[str, dict[str, float]] = {}
+
+    # ---------- REST ----------
+    async def _post(self, payload: dict, weight: int = 2):
+        await self.rl.take(weight)
+        for attempt in range(3):
+            try:
+                async with self.s.post(INFO, json=payload, timeout=15) as r:
+                    if r.status == 429:
+                        await asyncio.sleep(3 * (attempt + 1))
+                        continue
+                    r.raise_for_status()
+                    return await r.json(content_type=None)
+            except Exception as e:
+                if attempt == 2:
+                    print(f"[hl] info {payload.get('type')}: {e!r}")
+                    return None
+                await asyncio.sleep(1.5 ** attempt)
+
+    async def _positions(self, addr: str) -> dict[str, float]:
+        d = await self._post({"type": "clearinghouseState", "user": addr})
+        if not d:
+            return {}
+        out = {}
+        for ap in d.get("assetPositions", []):
+            p = ap.get("position", {})
+            if p.get("coin") and float(p.get("szi", 0)) != 0:
+                out[p["coin"]] = float(p["szi"])
+        return out
+
+    async def _equity(self, addr: str) -> float:
+        d = await self._post({"type": "clearinghouseState", "user": addr})
+        try:
+            return float(d["marginSummary"]["accountValue"])
+        except Exception:
+            return 0.0
+
+    @staticmethod
+    def _dd(history: list) -> float:
+        peak, worst = 0.0, 0.0
+        for _, v in history:
+            v = float(v)
+            peak = max(peak, v)
+            if peak > 0:
+                worst = max(worst, (peak - v) / peak)
+        return worst
+
+    async def refresh_cohort(self):
+        try:
+            async with self.s.get(STATS, timeout=30) as r:
+                r.raise_for_status()
+                rows = (await r.json(content_type=None)).get("leaderboardRows", [])
+        except Exception as e:
+            print(f"[hl] leaderboard: {e!r}")
+            return
+
+        cands = []
+        for row in rows:
+            addr = (row.get("ethAddress") or "").lower()
+            if not addr or addr in self.blacklist or addr == HLP:
+                continue
+            eq = float(row.get("accountValue") or 0)
+            if not (MIN_EQUITY <= eq <= MAX_EQUITY):
+                continue
+            perf = row.get("windowPerformances") or []
+            if isinstance(perf[0], (list, tuple)) if perf else False:
+                perf = dict((k, v) for k, v in perf)
+            month = perf.get("month", {}) if isinstance(perf, dict) else {}
+            alltime = perf.get("allTime", {}) if isinstance(perf, dict) else {}
+            if float(month.get("roi") or 0) < MIN_MONTH_ROI:
+                continue
+            if float(alltime.get("pnl") or 0) <= 0:
+                continue
+            cands.append((addr, eq, float(month.get("roi") or 0)))
+
+        cands.sort(key=lambda c: c[2], reverse=True)
+        keep: dict[str, dict] = {}
+
+        for addr, eq, roi in cands[: COHORT_MAX * 3]:
+            if len(keep) >= COHORT_MAX:
+                break
+            if await self._post({"type": "vaultDetails", "vaultAddress": addr}, weight=2):
+                continue                                    # bỏ vault/HLP
+            hist = await self._post({"type": "portfolio", "user": addr}, weight=20)
+            if not hist:
+                continue
+            series = (hist.get("month") or {}).get("accountValueHistory") or []
+            if self._dd(series) > MAX_DRAWDOWN:
+                continue
+            fills = await self._post(
+                {"type": "userFillsByTime", "user": addr,
+                 "startTime": int((time.time() - 30 * 86400) * 1000)},
+                weight=20)
+            if not fills or len(fills) < MIN_FILLS_30D:
+                continue
+            keep[addr] = {"equity": eq, "roi_month": roi, "fills_30d": len(fills)}
+
+        # giữ ví cũ nếu vẫn hợp lệ, tránh subscribe lại liên tục
+        self.cohort = keep
+        print(f"[hl] cohort {len(keep)} ví")
+        await self._resubscribe()
+
+    # ---------- WS ----------
+    async def _resubscribe(self):
+        if not self.ws or self.ws.closed:
+            return
+        want = set(self.cohort)
+        for addr in want - self.subscribed:
+            await self.ws.send_json({"method": "subscribe",
+                                     "subscription": {"type": "userFills", "user": addr}})
+            self.subscribed.add(addr)
+        for addr in self.subscribed - want:
+            await self.ws.send_json({"method": "unsubscribe",
+                                     "subscription": {"type": "userFills", "user": addr}})
+            self.subscribed.discard(addr)
+
+    async def _ws_loop(self):
+        while True:
+            try:
+                async with self.s.ws_connect(WS, heartbeat=30, timeout=15) as ws:
+                    self.ws = ws
+                    self.subscribed.clear()
+                    await self._resubscribe()
+                    async for msg in ws:
+                        if msg.type == aiohttp.WSMsgType.TEXT:
+                            await self._on_msg(json.loads(msg.data))
+                        elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                            break
+            except Exception as e:
+                print(f"[hl] ws: {e!r}")
+            self.ws = None
+            await asyncio.sleep(3 + random.random() * 4)
+
+    async def _on_msg(self, m: dict):
+        if m.get("channel") != "userFills":
+            return
+        addr = (m.get("user") or "").lower()
+        if addr not in self.cohort:
+            return
+        for f in m.get("data", {}).get("fills", []):
+            await self._handle_fill(addr, f)
+
+    # ---------- lọc fill ----------
+    async def _handle_fill(self, addr: str, f: dict):
+        tid = str(f.get("tid"))
+        if tid in self.seen_tids:
+            return
+        self.seen_tids.append(tid)
+
+        if f.get("dir") not in ENTRY_DIRS:
+            return
+        if not f.get("crossed"):
+            return                                   # maker: do dự, không phải quyết định
+        coin = f.get("coin", "")
+        if coin in ("@107", "@1"):                   # spot index, bỏ
+            return
+
+        px, sz = float(f.get("px") or 0), float(f.get("sz") or 0)
+        notional = px * sz
+        stats = self.cohort.get(addr, {})
+        eq = stats.get("equity") or await self._equity(addr)
+        if eq <= 0 or notional < 500:
+            return
+        if notional / eq < 0.02:                     # <2% equity: nhiễu
+            return
+
+        base = COIN_MAP.get(coin, coin)
+        symbol = f"{base}USDT"
+        if symbol not in self.tradable:
+            return
+
+        side = "LONG" if f.get("side") == "B" else "SHORT"
+        lev = None
+        pos = (await self._positions(addr)).get(coin)
+        if pos is not None:
+            d = await self._post({"type": "clearinghouseState", "user": addr})
+            for ap in (d or {}).get("assetPositions", []):
+                if ap.get("position", {}).get("coin") == coin:
+                    lev = float(ap["position"].get("leverage", {}).get("value") or 0) or None
+
+        sig = Signal(
+            source="hyperliquid", source_id=f"hl:{tid}", author=addr, symbol=symbol,
+            side=side, entry_low=px, entry_high=px, take_profits=[], stop_loss=None,
+            leverage=lev, raw_text=f"{f.get('dir')} {sz} {coin} @ {px}",
+            posted_at=datetime.fromtimestamp(f["time"] / 1000, timezone.utc),
+            meta={"coin": coin, "wallet_equity": eq, "notional": notional,
+                  "pct_equity": notional / eq, "fill_px": px, "size": sz})
+
+        self.pending[tid] = {"sig": sig, "due": time.monotonic() + PERSIST_SEC,
+                             "addr": addr, "coin": coin, "size": sz}
+
+    async def _drain_pending(self):
+        now = time.monotonic()
+        for tid in [k for k, v in self.pending.items() if v["due"] <= now]:
+            p = self.pending.pop(tid)
+            cur = (await self._positions(p["addr"])).get(p["coin"], 0.0)
+            # vị thế phải còn, cùng dấu và >=50% size ban đầu
+            if cur == 0 or (cur > 0) != (p["size"] > 0) or abs(cur) < 0.5 * abs(p["size"]):
+                continue
+            self.pending[tid] = None
+            await self.on_signal(p["sig"])
+
+    # ---------- vòng đời ----------
+    async def run(self):
+        await self.refresh_cohort()
+        last_refresh = time.monotonic()
+        ws_task = asyncio.create_task(self._ws_loop())
+        try:
+            while True:
+                await asyncio.sleep(5)
+                await self._drain_pending()
+                if time.monotonic() - last_refresh > REFRESH_SEC:
+                    await self.refresh_cohort()
+                    last_refresh = time.monotonic()
+        finally:
+            ws_task.cancel()
